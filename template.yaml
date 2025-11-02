@@ -1,0 +1,253 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Bedrock-Powered Compliance Orchestration Agent
+
+Parameters:
+  SupervisorAgentId:
+    Type: String
+    Description: Bedrock Supervisor Agent ID (from agent_ids.json)
+    Default: ""
+  
+  ComplianceMapperAgentId:
+    Type: String
+    Description: Bedrock Compliance Mapper Agent ID
+    Default: ""
+  
+  RemediationPlannerAgentId:
+    Type: String
+    Description: Bedrock Remediation Planner Agent ID
+    Default: ""
+
+Globals:
+  Function:
+    Timeout: 300
+    Runtime: python3.12
+    MemorySize: 1024
+    Environment:
+      Variables:
+        SUPERVISOR_AGENT_ID: !Ref SupervisorAgentId
+        MAPPER_AGENT_ID: !Ref ComplianceMapperAgentId
+        PLANNER_AGENT_ID: !Ref RemediationPlannerAgentId
+        REGION: !Ref AWS::Region
+
+Resources:
+  # Lambda Execution Role
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ComplianceAgentLambdaRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AmazonEC2ReadOnlyAccess
+        - arn:aws:iam::aws:policy/AmazonSSMReadOnlyAccess
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeAgent
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: '*'
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ComplianceIncidents'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ComplianceControls'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ComplianceIncidents/index/*'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/ComplianceControls/index/*'
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: 'arn:aws:s3:::compliance-evidence-*/*'
+
+  # Detection Agent Lambda
+  DetectionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ComplianceDetectionAgent
+      CodeUri: lambda/detection/
+      Handler: detection_agent.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Description: Detects compliance violations in AWS infrastructure
+      Events:
+        ScheduledScan:
+          Type: Schedule
+          Properties:
+            Schedule: rate(15 minutes)
+            Description: Run compliance detection every 15 minutes
+            Enabled: true
+
+  # Bedrock Supervisor Lambda
+  BedrockSupervisorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: BedrockSupervisor
+      CodeUri: lambda/supervisor/
+      Handler: bedrock_supervisor.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Description: Bedrock-powered supervisor agent for compliance orchestration
+
+  # Compliance Mapper Lambda (Bedrock-powered)
+  ComplianceMapperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ComplianceMapperBedrock
+      CodeUri: lambda/mapper/
+      Handler: compliance_mapper_bedrock.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Description: Maps incidents to compliance frameworks using Bedrock AI
+
+  # Evidence Generator Lambda
+  EvidenceGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ComplianceEvidenceAgent
+      CodeUri: lambda/evidence/
+      Handler: evidence_generator.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Description: Generates audit-ready compliance evidence reports
+
+  # API Gateway for manual triggers
+  ComplianceAPI:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: ComplianceAgentAPI
+      StageName: prod
+      Description: API for triggering compliance workflows
+
+  # API Lambda for orchestration
+  APIFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: ComplianceAPIHandler
+      InlineCode: |
+        import json
+        import boto3
+        
+        lambda_client = boto3.client('lambda')
+        
+        def lambda_handler(event, context):
+            action = event.get('pathParameters', {}).get('action')
+            
+            if action == 'detect':
+                response = lambda_client.invoke(
+                    FunctionName='ComplianceDetectionAgent',
+                    InvocationType='RequestResponse'
+                )
+            elif action == 'analyze':
+                response = lambda_client.invoke(
+                    FunctionName='BedrockSupervisor',
+                    InvocationType='RequestResponse'
+                )
+            elif action == 'evidence':
+                response = lambda_client.invoke(
+                    FunctionName='ComplianceEvidenceAgent',
+                    InvocationType='RequestResponse'
+                )
+            else:
+                return {
+                    'statusCode': 400,
+                    'body': json.dumps({'error': 'Invalid action'})
+                }
+            
+            result = json.loads(response['Payload'].read())
+            return {
+                'statusCode': 200,
+                'body': json.dumps(result)
+            }
+      Handler: index.lambda_handler
+      Runtime: python3.12
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Events:
+        ApiEvent:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ComplianceAPI
+            Path: /compliance/{action}
+            Method: POST
+
+  # CloudWatch Log Groups
+  DetectionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ComplianceDetectionAgent
+      RetentionInDays: 7
+
+  SupervisorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/BedrockSupervisor
+      RetentionInDays: 7
+
+  MapperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ComplianceMapperBedrock
+      RetentionInDays: 7
+
+  EvidenceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/ComplianceEvidenceAgent
+      RetentionInDays: 7
+
+Outputs:
+  DetectionFunctionArn:
+    Description: ARN of Detection Lambda Function
+    Value: !GetAtt DetectionFunction.Arn
+    Export:
+      Name: ComplianceDetectionFunctionArn
+
+  SupervisorFunctionArn:
+    Description: ARN of Bedrock Supervisor Lambda Function
+    Value: !GetAtt BedrockSupervisorFunction.Arn
+    Export:
+      Name: ComplianceSupervisorFunctionArn
+
+  MapperFunctionArn:
+    Description: ARN of Compliance Mapper Lambda Function
+    Value: !GetAtt ComplianceMapperFunction.Arn
+    Export:
+      Name: ComplianceMapperFunctionArn
+
+  EvidenceFunctionArn:
+    Description: ARN of Evidence Generator Lambda Function
+    Value: !GetAtt EvidenceGeneratorFunction.Arn
+    Export:
+      Name: ComplianceEvidenceFunctionArn
+
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ComplianceAPI}.execute-api.${AWS::Region}.amazonaws.com/prod'
+    Export:
+      Name: ComplianceAPIEndpoint
+
+  LambdaExecutionRoleArn:
+    Description: ARN of Lambda execution role
+    Value: !GetAtt LambdaExecutionRole.Arn
+    Export:
+      Name: ComplianceLambdaRoleArn

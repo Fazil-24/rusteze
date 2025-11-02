@@ -1,0 +1,8 @@
+{
+  "model": "anthropic.claude-3-5-sonnet-20241022-v2:0",
+  "temperature": 0.1,
+  "max_tokens": 2000,
+  "auto_remediate": false,
+  "notification_email": "admin@company.com",
+  "scan_frequency": "15 min"
+}
