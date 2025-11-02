@@ -1,0 +1,1 @@
+An AI-powered compliance automation system that autonomously detects, analyzes, remediates, verifies, and manages approval workflows for security violations. Built using 5 specialized AI agents powered by AWS Bedrock 
